@@ -64,7 +64,18 @@ public sealed class ProtocolTests
         Assert.Equal(4, ControlProtocol.Version);
         Assert.Contains("\"inputSchema\":", json);
         Assert.Contains("\"additionalProperties\":false", json);
-        Assert.Equal(5, ToolDefinitions.All.Length);
+        Assert.Contains("\"name\":\"scan_sheets\"", json);
+        Assert.Contains("\"name\":\"query_region\"", json);
+        Assert.Contains("\"name\":\"draw_geometry_batch\"", json);
+        Assert.Contains("\"name\":\"edit_geometry_ops\"", json);
+        Assert.Contains("\"name\":\"create_dimensions_batch\"", json);
+        Assert.Contains("\"name\":\"create_rich_mtext\"", json);
+        Assert.Contains("\"name\":\"create_table\"", json);
+        Assert.Contains("\"name\":\"clone_and_update_blocks\"", json);
+        Assert.Contains("\"name\":\"define_or_sync_block\"", json);
+        Assert.Contains("\"name\":\"layout_blocks_along_curve\"", json);
+        Assert.Contains("\"name\":\"import_from_template\"", json);
+        Assert.Equal(16, ToolDefinitions.All.Length);
     }
 
     [Fact]

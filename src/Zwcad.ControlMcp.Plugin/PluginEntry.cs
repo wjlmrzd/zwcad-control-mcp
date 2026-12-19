@@ -56,7 +56,8 @@ public sealed class PluginEntry : IExtensionApplication
         _instanceRegistration = new InstanceRegistrationHost(dataDirectory);
         _executionEngine = new CadExecutionEngine(
             _instanceRegistration.InstanceId,
-            dataDirectory);
+            dataDirectory,
+            ControlStorage.LoadConfiguration(pluginDirectory));
 
         // A hidden WinForms control gives the plugin a message-loop-bound
         // handle on the CAD UI thread so pipe callbacks can wake the main

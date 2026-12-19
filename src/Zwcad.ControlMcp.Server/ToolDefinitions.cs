@@ -161,7 +161,331 @@ internal static class ToolDefinitions
                 idempotentHint = true,
                 openWorldHint = false
             }
+        },
+        new
+        {
+            name = "scan_sheets",
+            title = "Scan drawing sheets",
+            description = "Read-only. Scan model and paper spaces for title blocks and sheet frames (closed rectangular polylines) and return a sheet index with sheet name, sheet number, scale, attributes, frame layer and bbox. Use frame_layers to restrict candidate frame layers and title_block_patterns to restrict title block names (wildcards allowed).",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "instance_id", "document_id" },
+                properties = new
+                {
+                    instance_id = InstanceId(),
+                    document_id = DocumentId(),
+                    frame_layers = new { type = "array", items = new { type = "string" } },
+                    title_block_patterns = new { type = "array", items = new { type = "string" } },
+                    timeout_ms = TimeoutProperty()
+                },
+                additionalProperties = false
+            },
+            outputSchema = GenericOutputSchema(),
+            annotations = ReadOnlyAnnotations()
+        },
+        new
+        {
+            name = "query_region",
+            title = "Query entities in region",
+            description = "Read-only. Query entities in the current space filtered by bbox (4 numbers [minX,minY,maxX,maxY]), layers (wildcards allowed) and entity_types (LINE, LWPOLYLINE, CIRCLE, ARC, INSERT, DIMENSION, TEXT, MTEXT, HATCH, PROXY, TABLE...). mode=summary returns counts by layer/type; mode=detail returns serialized entities with paging (offset/limit up to 2000). Proxy entities are described by their original class/application without running app code.",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "instance_id", "document_id" },
+                properties = new
+                {
+                    instance_id = InstanceId(),
+                    document_id = DocumentId(),
+                    bbox = new { type = "array", items = new { type = "number" }, minItems = 4, maxItems = 4 },
+                    layers = new { type = "array", items = new { type = "string" } },
+                    entity_types = new { type = "array", items = new { type = "string" } },
+                    skip_frozen_or_off = new { type = "boolean", @default = true },
+                    mode = new { type = "string", @enum = new[] { "summary", "detail" }, @default = "summary" },
+                    offset = new { type = "integer", minimum = 0, @default = 0 },
+                    limit = new { type = "integer", minimum = 1, maximum = 2000, @default = 200 },
+                    include_proxy_geometry = new { type = "boolean", @default = false },
+                    timeout_ms = TimeoutProperty()
+                },
+                additionalProperties = false
+            },
+            outputSchema = GenericOutputSchema(),
+            annotations = ReadOnlyAnnotations()
+        },
+        new
+        {
+            name = "draw_geometry_batch",
+            title = "Draw geometry batch",
+            description = "Write tool. Draw multiple lines, polylines (bulges/widths/closed), circles, arcs and hatches in a single transaction and one undo group. Layers are auto-created. Set dry_run=true to validate without creating. Blocked by read_only and protected_layers.",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "instance_id", "document_id", "entities" },
+                properties = new
+                {
+                    instance_id = InstanceId(),
+                    document_id = DocumentId(),
+                    entities = new { type = "array", items = new { type = "object" } },
+                    dry_run = new { type = "boolean", @default = false },
+                    timeout_ms = TimeoutProperty()
+                },
+                additionalProperties = false
+            },
+            outputSchema = GenericOutputSchema(),
+            annotations = WriteAnnotations()
+        },
+        new
+        {
+            name = "edit_geometry_ops",
+            title = "Edit geometry operations",
+            description = "Write tool. Apply ordered operations (move, rotate, scale, delete, offset, break, fillet) to entities by handle in a single transaction and one undo group. Respects protected_layers and dry_run.",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "instance_id", "document_id", "operations" },
+                properties = new
+                {
+                    instance_id = InstanceId(),
+                    document_id = DocumentId(),
+                    operations = new { type = "array", items = new { type = "object" } },
+                    dry_run = new { type = "boolean", @default = false },
+                    timeout_ms = TimeoutProperty()
+                },
+                additionalProperties = false
+            },
+            outputSchema = GenericOutputSchema(),
+            annotations = WriteAnnotations()
+        },
+        new
+        {
+            name = "create_dimensions_batch",
+            title = "Create dimensions batch",
+            description = "Write tool. Create linear, aligned, radius, diameter, continue (chain) dimensions and MLeaders in one transaction. Supports inheriting dimstyle data from reference_dim_handle or dim_style and per-dimension text_override/dry_run.",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "instance_id", "document_id", "dimensions" },
+                properties = new
+                {
+                    instance_id = InstanceId(),
+                    document_id = DocumentId(),
+                    dimensions = new { type = "array", items = new { type = "object" } },
+                    dim_style = new { type = "string" },
+                    reference_dim_handle = new { type = "string" },
+                    dry_run = new { type = "boolean", @default = false },
+                    timeout_ms = TimeoutProperty()
+                },
+                additionalProperties = false
+            },
+            outputSchema = GenericOutputSchema(),
+            annotations = WriteAnnotations()
+        },
+        new
+        {
+            name = "create_rich_mtext",
+            title = "Create rich MText",
+            description = "Write tool. Create MText with per-segment font control codes (segments: text, font_type ttf|shx, font_name, height_scale, bold/italic/charset/pitch). Generates \\fTTF|...; for TTF and \\FSHX; for SHX, validates fonts exist, and reports missing_fonts without failing.",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "instance_id", "document_id", "position" },
+                properties = new
+                {
+                    instance_id = InstanceId(),
+                    document_id = DocumentId(),
+                    position = new { type = "array", items = new { type = "number" } },
+                    layer = new { type = "string", @default = "0" },
+                    text_height = new { type = "number", @default = 3.5 },
+                    width = new { type = "number", @default = 100 },
+                    rotation_deg = new { type = "number", @default = 0 },
+                    attachment = new { type = "string", @default = "TopLeft" },
+                    text_style = new { type = "string" },
+                    segments = new { type = "array", items = new { type = "object" } },
+                    contents = new { type = "string" },
+                    raw_contents = new { type = "string" },
+                    dry_run = new { type = "boolean", @default = false },
+                    timeout_ms = TimeoutProperty()
+                },
+                additionalProperties = false
+            },
+            outputSchema = GenericOutputSchema(),
+            annotations = WriteAnnotations()
+        },
+        new
+        {
+            name = "create_table",
+            title = "Create table",
+            description = "Write tool. Create a ZWCAD Table entity from a 2D string array (rows) at position, with column widths, row height and optional cell text height.",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "instance_id", "document_id", "position", "rows" },
+                properties = new
+                {
+                    instance_id = InstanceId(),
+                    document_id = DocumentId(),
+                    position = new { type = "array", items = new { type = "number" } },
+                    rows = new { type = "array", items = new { type = "array", items = new { type = "string" } } },
+                    layer = new { type = "string", @default = "0" },
+                    row_height = new { type = "number", @default = 6 },
+                    column_widths = new { type = "array", items = new { type = "number" } },
+                    column_width = new { type = "number", @default = 25 },
+                    text_height = new { type = "number" },
+                    dry_run = new { type = "boolean", @default = false },
+                    timeout_ms = TimeoutProperty()
+                },
+                additionalProperties = false
+            },
+            outputSchema = GenericOutputSchema(),
+            annotations = WriteAnnotations()
+        },
+        new
+        {
+            name = "clone_and_update_blocks",
+            title = "Clone block references",
+            description = "Write tool. Clone a source block reference (source_handle) to one or more target positions with per-target rotation/scale/layer/attribute updates. AttributeReferences are rebuilt from the block definition so attributes are never lost.",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "instance_id", "document_id", "source_handle" },
+                properties = new
+                {
+                    instance_id = InstanceId(),
+                    document_id = DocumentId(),
+                    source_handle = new { type = "string" },
+                    targets = new { type = "array", items = new { type = "object" } },
+                    positions = new { type = "array", items = new { type = "array", items = new { type = "number" } } },
+                    dry_run = new { type = "boolean", @default = false },
+                    timeout_ms = TimeoutProperty()
+                },
+                additionalProperties = false
+            },
+            outputSchema = GenericOutputSchema(),
+            annotations = WriteAnnotations()
+        },
+        new
+        {
+            name = "define_or_sync_block",
+            title = "Define or sync block",
+            description = "Write tool. action=create defines a block from attribute_definitions/entities or collected handles (collect_handles); action=sync updates every block reference's attributes to match the block definition (ATTSYNC equivalent); create_and_sync both. Base point is locked to base_point.",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "instance_id", "document_id", "block_name" },
+                properties = new
+                {
+                    instance_id = InstanceId(),
+                    document_id = DocumentId(),
+                    action = new { type = "string", @enum = new[] { "create", "sync", "create_and_sync" }, @default = "create" },
+                    block_name = new { type = "string" },
+                    base_point = new { type = "array", items = new { type = "number" } },
+                    attribute_definitions = new { type = "array", items = new { type = "object" } },
+                    entities = new { type = "array", items = new { type = "object" } },
+                    collect_handles = new { type = "array", items = new { type = "string" } },
+                    erase_sources = new { type = "boolean", @default = true },
+                    insert = new { type = "array", items = new { type = "object" } },
+                    dry_run = new { type = "boolean", @default = false },
+                    timeout_ms = TimeoutProperty()
+                },
+                additionalProperties = false
+            },
+            outputSchema = GenericOutputSchema(),
+            annotations = WriteAnnotations()
+        },
+        new
+        {
+            name = "layout_blocks_along_curve",
+            title = "Layout blocks along curve",
+            description = "Write tool. Insert block references at fixed spacing along a curve entity (curve_handle), rotated to the tangent if align_rotation=true, offset to normal side. mode=single|both|staggered. Auto-numbering via number_tag/prefix/suffix or {n} placeholders in attributes.",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "instance_id", "document_id", "curve_handle", "block_name", "spacing" },
+                properties = new
+                {
+                    instance_id = InstanceId(),
+                    document_id = DocumentId(),
+                    curve_handle = new { type = "string" },
+                    block_name = new { type = "string" },
+                    spacing = new { type = "number" },
+                    offset = new { type = "number", @default = 0 },
+                    mode = new { type = "string", @enum = new[] { "single", "both", "staggered" }, @default = "single" },
+                    side = new { type = "integer", @default = 1 },
+                    start_distance = new { type = "number", @default = 0 },
+                    end_distance = new { type = "number" },
+                    start_number = new { type = "integer", @default = 1 },
+                    number_tag = new { type = "string" },
+                    prefix = new { type = "string", @default = "" },
+                    suffix = new { type = "string", @default = "" },
+                    attributes = new { type = "object" },
+                    layer = new { type = "string" },
+                    align_rotation = new { type = "boolean", @default = true },
+                    scale = new { type = "number", @default = 1 },
+                    dry_run = new { type = "boolean", @default = false },
+                    timeout_ms = TimeoutProperty()
+                },
+                additionalProperties = false
+            },
+            outputSchema = GenericOutputSchema(),
+            annotations = WriteAnnotations()
+        },
+        new
+        {
+            name = "import_from_template",
+            title = "Import from template DWG",
+            description = "Write tool. Silently open a template DWG and import selected blocks, text styles, dim styles, linetypes and layers into the current drawing. Specify 'import' items ({type,name}) or shorthand lists. Existing records and xrefs are skipped.",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "instance_id", "document_id", "template_path" },
+                properties = new
+                {
+                    instance_id = InstanceId(),
+                    document_id = DocumentId(),
+                    template_path = new { type = "string" },
+                    import = new { type = "array", items = new { type = "object" } },
+                    blocks = new { type = "array", items = new { type = "string" } },
+                    text_styles = new { type = "array", items = new { type = "string" } },
+                    dim_styles = new { type = "array", items = new { type = "string" } },
+                    linetypes = new { type = "array", items = new { type = "string" } },
+                    layers = new { type = "array", items = new { type = "string" } },
+                    dry_run = new { type = "boolean", @default = false },
+                    timeout_ms = TimeoutProperty()
+                },
+                additionalProperties = false
+            },
+            outputSchema = GenericOutputSchema(),
+            annotations = WriteAnnotations()
         }
+    };
+
+    private static object TimeoutProperty() => new
+    {
+        type = "integer",
+        minimum = 1000,
+        maximum = 900000,
+        @default = 60000
+    };
+
+    private static object GenericOutputSchema() => new
+    {
+        type = "object",
+        required = new[] { "status" },
+        properties = new
+        {
+            status = new { type = "string" },
+            message = new { type = new[] { "string", "null" } },
+            result = new { type = new[] { "object", "null" } }
+        },
+        additionalProperties = true
+    };
+
+    private static object WriteAnnotations() => new
+    {
+        readOnlyHint = false,
+        destructiveHint = true,
+        idempotentHint = false,
+        openWorldHint = false
     };
 
     private static object EmptyInput() => new

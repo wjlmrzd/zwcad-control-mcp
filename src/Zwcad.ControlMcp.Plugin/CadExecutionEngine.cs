@@ -10,22 +10,29 @@ using System.Runtime.Serialization;
 using System.Security.Cryptography;
 using System.Threading;
 using Zwcad.ControlMcp.Contracts;
+using Zwcad.ControlMcp.Plugin.Tools;
 using ZwSoft.ZwCAD.DatabaseServices;
 using ZwSoft.ZwCAD.Runtime;
 using CadApplication = ZwSoft.ZwCAD.ApplicationServices.Application;
+using CadDocument = ZwSoft.ZwCAD.ApplicationServices.Document;
 
 namespace Zwcad.ControlMcp.Plugin;
 
 internal sealed class CadExecutionEngine
 {
     private readonly string _instanceId;
+    private readonly ControlConfiguration _configuration;
     private readonly DocumentRegistry _documentRegistry = new DocumentRegistry();
     private readonly SelectionRegistry _selectionRegistry;
     private readonly SelectionInspector _selectionInspector;
 
-    public CadExecutionEngine(string instanceId, string dataDirectory)
+    public CadExecutionEngine(
+        string instanceId,
+        string dataDirectory,
+        ControlConfiguration? configuration = null)
     {
         _instanceId = instanceId;
+        _configuration = configuration ?? new ControlConfiguration();
         _selectionRegistry = new SelectionRegistry(dataDirectory);
         _selectionInspector = new SelectionInspector(dataDirectory);
     }
@@ -146,11 +153,22 @@ internal sealed class CadExecutionEngine
                     };
                     break;
                 default:
-                    response = Failure(
-                        request,
-                        "failed",
-                        $"Unknown operation '{request.Operation}'.",
-                        stopwatch);
+                    if (IsHighLevelTool(request.Operation))
+                    {
+                        response = ExecuteHighLevelTool(
+                            request,
+                            documentRecord.Document,
+                            stopwatch);
+                    }
+                    else
+                    {
+                        response = Failure(
+                            request,
+                            "failed",
+                            $"Unknown operation '{request.Operation}'.",
+                            stopwatch);
+                    }
+
                     break;
             }
 
@@ -173,8 +191,111 @@ internal sealed class CadExecutionEngine
         }
     }
 
+    private static readonly HashSet<string> HighLevelTools =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "scan_sheets",
+            "query_region",
+            "draw_geometry_batch",
+            "edit_geometry_ops",
+            "create_dimensions_batch",
+            "create_rich_mtext",
+            "create_table",
+            "clone_and_update_blocks",
+            "define_or_sync_block",
+            "layout_blocks_along_curve",
+            "import_from_template"
+        };
+
     private static readonly ConcurrentDictionary<string, Type> ScriptTypeCache =
         new ConcurrentDictionary<string, Type>(StringComparer.OrdinalIgnoreCase);
+
+    private static bool IsHighLevelTool(string? operation) =>
+        !string.IsNullOrWhiteSpace(operation) && HighLevelTools.Contains(operation!);
+
+    /// <summary>
+    /// Phase 2 high-level tools. Read tools open a read-only transaction and
+    /// never commit; write tools route through ToolContext (read_only switch,
+    /// protected_layers guard) and run inside one transaction so a single
+    /// Undo reverts the whole batch. Each tool is dispatched inside one
+    /// ZWMCPDISPATCH command invocation by PluginEntry.
+    /// </summary>
+    private CadResponse ExecuteHighLevelTool(
+        CadRequest request,
+        CadDocument document,
+        Stopwatch stopwatch)
+    {
+        try
+        {
+            var args = JsonArgs.Parse(request.ArgumentsJson);
+            var context = new ToolContext(_configuration);
+            var database = document.Database;
+            Dictionary<string, object?> result;
+            switch (request.Operation)
+            {
+                case "scan_sheets":
+                {
+                    using var transaction = database.TransactionManager.StartTransaction();
+                    result = SheetScanner.Scan(document, transaction, args);
+                    break;
+                }
+                case "query_region":
+                {
+                    using var transaction = database.TransactionManager.StartTransaction();
+                    result = RegionQuery.Query(document, transaction, args);
+                    break;
+                }
+                case "draw_geometry_batch":
+                    result = DrawingTools.DrawGeometryBatch(document, args, context);
+                    break;
+                case "edit_geometry_ops":
+                    result = DrawingTools.EditGeometryOps(document, args, context);
+                    break;
+                case "create_dimensions_batch":
+                    result = AnnotationTools.CreateDimensionsBatch(document, args, context);
+                    break;
+                case "create_rich_mtext":
+                    result = AnnotationTools.CreateRichMText(document, args, context);
+                    break;
+                case "create_table":
+                    result = AnnotationTools.CreateTable(document, args, context);
+                    break;
+                case "clone_and_update_blocks":
+                    result = BlockTools.CloneAndUpdateBlocks(document, args, context);
+                    break;
+                case "define_or_sync_block":
+                    result = BlockTools.DefineOrSyncBlock(document, args, context);
+                    break;
+                case "layout_blocks_along_curve":
+                    result = BlockTools.LayoutBlocksAlongCurve(document, args, context);
+                    break;
+                case "import_from_template":
+                    result = TemplateTools.ImportFromTemplate(document, args, context);
+                    break;
+                default:
+                    return Failure(
+                        request,
+                        "failed",
+                        $"Unknown operation '{request.Operation}'.",
+                        stopwatch);
+            }
+
+            return new CadResponse
+            {
+                RequestId = request.RequestId,
+                Status = "completed",
+                ResultJson = RuntimeJsonWriter.Serialize(result)
+            };
+        }
+        catch (ToolException exception)
+        {
+            return Failure(request, exception.Status, exception.Message, stopwatch);
+        }
+        catch (System.Exception exception)
+        {
+            return Failure(request, "runtime_error", exception.ToString(), stopwatch);
+        }
+    }
 
     private static CadResponse RunCSharp(
         CadRequest request,

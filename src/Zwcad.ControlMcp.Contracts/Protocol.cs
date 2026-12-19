@@ -91,6 +91,18 @@ public static class ControlStorage
             : applicationDirectory;
     }
 
+    public static ControlConfiguration LoadConfiguration(string applicationDirectory)
+    {
+        var configurationPath = FindConfigurationPath(
+            Path.GetFullPath(applicationDirectory));
+        if (configurationPath == null)
+        {
+            return new ControlConfiguration();
+        }
+
+        return ReadConfiguration(configurationPath) ?? new ControlConfiguration();
+    }
+
     private static ControlConfiguration? ReadConfiguration(string path)
     {
         if (!File.Exists(path))
@@ -119,6 +131,19 @@ public sealed class ControlConfiguration
 {
     [DataMember(Name = "data_directory", Order = 1)]
     public string? DataDirectory { get; set; }
+
+    /// <summary>
+    /// Wildcard ("*"/"?") or literal layer names that write tools must never
+    /// modify or delete (for example terrain basemaps or red-line layers).
+    /// </summary>
+    [DataMember(Name = "protected_layers", Order = 2, EmitDefaultValue = false)]
+    public List<string>? ProtectedLayers { get; set; }
+
+    /// <summary>
+    /// When true all write tools refuse to run.
+    /// </summary>
+    [DataMember(Name = "read_only", Order = 3, EmitDefaultValue = false)]
+    public bool ReadOnly { get; set; }
 }
 
 [DataContract]
@@ -180,6 +205,9 @@ public sealed class CadRequest
 
     [DataMember(Name = "png_dpi", Order = 19)]
     public int PngDpi { get; set; } = 150;
+
+    [DataMember(Name = "arguments_json", Order = 20, EmitDefaultValue = false)]
+    public string? ArgumentsJson { get; set; }
 
 }
 

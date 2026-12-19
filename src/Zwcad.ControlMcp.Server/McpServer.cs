@@ -7,6 +7,22 @@ namespace Zwcad.ControlMcp.Server;
 
 internal sealed class McpServer
 {
+    private static readonly HashSet<string> HighLevelToolNames =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "scan_sheets",
+            "query_region",
+            "draw_geometry_batch",
+            "edit_geometry_ops",
+            "create_dimensions_batch",
+            "create_rich_mtext",
+            "create_table",
+            "clone_and_update_blocks",
+            "define_or_sync_block",
+            "layout_blocks_along_curve",
+            "import_from_template"
+        };
+
     private static readonly string[] SupportedProtocolVersions =
     {
         "2025-11-25",
@@ -264,6 +280,16 @@ internal sealed class McpServer
                         TimeSpan.FromMilliseconds(interactionTimeout + 5_000L);
                     break;
                 default:
+                    if (HighLevelToolNames.Contains(name))
+                    {
+                        request.Operation = name;
+                        request.ArgumentsJson = arguments.ValueKind == JsonValueKind.Object
+                            ? arguments.GetRawText()
+                            : "{}";
+                        timeout = ReadTimeout(arguments, "timeout_ms", 60_000);
+                        break;
+                    }
+
                     throw new McpException(-32602, $"Unknown tool: {name}");
             }
 
