@@ -148,7 +148,7 @@ internal static class ToolDefinitions
                     },
                     selection_id = SelectionId(),
                     prompt = new { type = "string", description = "Prompt shown in ZWCAD when source=window." },
-                    dpi = new { type = "integer", minimum = 72, maximum = 600, @default = 150, description = "PNG rendering resolution." },
+                    dpi = new { type = "integer", minimum = 72, maximum = 300, @default = 150, description = "PNG rendering resolution (clamped to 72-300)." },
                     user_interaction_timeout_ms = InteractionTimeout()
                 },
                 additionalProperties = false

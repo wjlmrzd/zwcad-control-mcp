@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -6,6 +7,7 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
+using System.Security.Cryptography;
 using System.Threading;
 using Zwcad.ControlMcp.Contracts;
 using ZwSoft.ZwCAD.DatabaseServices;
@@ -171,6 +173,9 @@ internal sealed class CadExecutionEngine
         }
     }
 
+    private static readonly ConcurrentDictionary<string, Type> ScriptTypeCache =
+        new ConcurrentDictionary<string, Type>(StringComparer.OrdinalIgnoreCase);
+
     private static CadResponse RunCSharp(
         CadRequest request,
         ZwSoft.ZwCAD.ApplicationServices.Document document,
@@ -185,27 +190,33 @@ internal sealed class CadExecutionEngine
         var symbolsBytes = string.IsNullOrWhiteSpace(request.SymbolsBase64)
             ? null
             : Convert.FromBase64String(request.SymbolsBase64);
-        var assembly = symbolsBytes == null
-            ? Assembly.Load(assemblyBytes)
-            : Assembly.Load(assemblyBytes, symbolsBytes);
 
         const string generatedTypeName =
             "Zwcad.ControlMcp.Generated.SubmittedScript";
-        var scriptType = assembly.GetType(
-            generatedTypeName,
-            throwOnError: false,
-            ignoreCase: false);
-        if (scriptType == null)
+        var cacheKey = Convert.ToBase64String(SHA256.Create().ComputeHash(assemblyBytes));
+        if (!ScriptTypeCache.TryGetValue(cacheKey, out var scriptType))
         {
-            throw new InvalidOperationException(
-                $"Compiled assembly does not contain '{generatedTypeName}'.");
-        }
+            var assembly = symbolsBytes == null
+                ? Assembly.Load(assemblyBytes)
+                : Assembly.Load(assemblyBytes, symbolsBytes);
+            scriptType = assembly.GetType(
+                generatedTypeName,
+                throwOnError: false,
+                ignoreCase: false);
+            if (scriptType == null)
+            {
+                throw new InvalidOperationException(
+                    $"Compiled assembly does not contain '{generatedTypeName}'.");
+            }
 
-        if (scriptType.IsAbstract ||
-            !typeof(IZwcadScript).IsAssignableFrom(scriptType))
-        {
-            throw new InvalidOperationException(
-                $"'{generatedTypeName}' does not implement IZwcadScript.");
+            if (scriptType.IsAbstract ||
+                !typeof(IZwcadScript).IsAssignableFrom(scriptType))
+            {
+                throw new InvalidOperationException(
+                    $"'{generatedTypeName}' does not implement IZwcadScript.");
+            }
+
+            ScriptTypeCache[cacheKey] = scriptType;
         }
 
         var script = (IZwcadScript)Activator.CreateInstance(scriptType);
@@ -363,15 +374,7 @@ internal sealed class LispValueSnapshot
 
 internal static class ValueSnapshot
 {
-    public static string Serialize(object? value)
-    {
-        var snapshot = new RuntimeValueSnapshot
-        {
-            Type = value?.GetType().FullName ?? "null",
-            Value = ToInvariantString(value)
-        };
-        return WireJson.Serialize(snapshot);
-    }
+    public static string Serialize(object? value) => RuntimeJsonWriter.Serialize(value);
 
     public static string? ToInvariantString(object? value)
     {
@@ -385,17 +388,4 @@ internal static class ValueSnapshot
                 return value.ToString();
         }
     }
-}
-
-[DataContract]
-internal sealed class RuntimeValueSnapshot
-{
-    [DataMember(Name = "kind", Order = 1)]
-    public string Kind { get; set; } = "runtime_value";
-
-    [DataMember(Name = "type", Order = 2)]
-    public string Type { get; set; } = string.Empty;
-
-    [DataMember(Name = "value", Order = 3, EmitDefaultValue = false)]
-    public string? Value { get; set; }
 }

@@ -105,16 +105,21 @@ internal sealed class McpServer
         }
     }
 
-    private static object HandleInitialize(JsonElement root)
+    internal static object HandleInitialize(JsonElement root)
     {
-        var requested = root
-            .GetProperty("params")
-            .GetProperty("protocolVersion")
-            .GetString();
+        string? requested = null;
+        if (root.TryGetProperty("params", out var parameters) &&
+            parameters.ValueKind == JsonValueKind.Object &&
+            parameters.TryGetProperty("protocolVersion", out var versionElement) &&
+            versionElement.ValueKind == JsonValueKind.String)
+        {
+            requested = versionElement.GetString();
+        }
+
         var protocolVersion = requested != null &&
                               SupportedProtocolVersions.Contains(requested)
             ? requested
-            : SupportedProtocolVersions[0];
+            : "2025-03-26";
         return new
         {
             protocolVersion,
@@ -163,31 +168,6 @@ internal sealed class McpServer
 
         try
         {
-            var runtime = await _pipeClient.SendAsync(
-                        new CadRequest
-                        {
-                            RequestId = Guid.NewGuid().ToString("N"),
-                            Operation = "get_runtime_info",
-                            InstanceId = instance.InstanceId,
-                            DocumentId = request.DocumentId
-                        },
-                        TimeSpan.FromSeconds(10),
-                        cancellationToken,
-                        instance.PipeName)
-                    .ConfigureAwait(false);
-            if (runtime.Status != "completed")
-            {
-                return ToolError(
-                    "Cannot resolve the target ZWCAD document.",
-                    new
-                    {
-                        status = runtime.Status,
-                        message = runtime.Message,
-                        instance_id = instance.InstanceId,
-                        document_id = request.DocumentId
-                    });
-            }
-
             switch (name)
             {
                 case "select_entities":
@@ -203,8 +183,28 @@ internal sealed class McpServer
                 case "run_csharp":
                 {
                     var code = RequiredString(arguments, "code");
-                    if (runtime == null ||
-                        string.IsNullOrWhiteSpace(runtime.CadInstallDirectory))
+                    var zwcadDirectory = ResolveZwcadDirectory(instance);
+                    if (string.IsNullOrWhiteSpace(zwcadDirectory))
+                    {
+                        var runtime = await _pipeClient.SendAsync(
+                                new CadRequest
+                                {
+                                    RequestId = Guid.NewGuid().ToString("N"),
+                                    Operation = "get_runtime_info",
+                                    InstanceId = instance.InstanceId,
+                                    DocumentId = request.DocumentId
+                                },
+                                TimeSpan.FromSeconds(10),
+                                cancellationToken,
+                                instance.PipeName)
+                            .ConfigureAwait(false);
+                        if (!string.IsNullOrWhiteSpace(runtime.CadInstallDirectory))
+                        {
+                            zwcadDirectory = runtime.CadInstallDirectory;
+                        }
+                    }
+
+                    if (string.IsNullOrWhiteSpace(zwcadDirectory))
                     {
                         return ToolError(
                             "Cannot determine the active ZWCAD runtime.",
@@ -213,7 +213,7 @@ internal sealed class McpServer
 
                     var compilation = _compiler.Compile(
                         code,
-                        runtime.CadInstallDirectory);
+                        zwcadDirectory);
                     if (!compilation.Success)
                     {
                         return ToolError(
@@ -254,7 +254,7 @@ internal sealed class McpServer
                     request.IncludePdf = false;
                     request.IncludeGeometry = false;
                     request.IncludeProperties = false;
-                    request.PngDpi = Clamp(OptionalInteger(arguments, "dpi", 150), 72, 600);
+                    request.PngDpi = Clamp(OptionalInteger(arguments, "dpi", 150), 72, 300);
                     var interactionTimeout = ReadTimeoutMilliseconds(
                         arguments,
                         "user_interaction_timeout_ms",
@@ -338,49 +338,98 @@ internal sealed class McpServer
                 mimeType = "image/png"
             });
         }
-        else if (!string.IsNullOrWhiteSpace(imageError))
+
+        var payload = new JsonObject
         {
+            ["status"] = response.Status
+        };
+        if (!string.IsNullOrWhiteSpace(response.Message))
+        {
+            payload["message"] = response.Message;
         }
 
-        JsonElement structured;
+        payload["document"] = response.Document;
+        if (!string.IsNullOrWhiteSpace(response.DocumentId))
+        {
+            payload["document_id"] = response.DocumentId;
+        }
+
+        payload["elapsed_ms"] = response.ElapsedMilliseconds;
+        var output = new JsonArray();
+        if (response.Output != null)
+        {
+            foreach (var line in response.Output)
+            {
+                output.Add(line);
+            }
+        }
+
+        payload["output"] = output;
+
+        JsonNode? resultNode = null;
+        var selectionContext = false;
         if (!string.IsNullOrWhiteSpace(response.ResultJson))
         {
             var node = JsonNode.Parse(response.ResultJson!);
             if (node is JsonObject resultObject)
             {
-                var simplifiedObject = SimplifyResult(resultObject) as JsonObject ?? resultObject;
-                node = simplifiedObject;
+                selectionContext =
+                    resultObject["kind"]?.GetValue<string>() == "selection_context";
+                var simplified = SimplifyResult(resultObject) as JsonObject ?? resultObject;
                 if (image != null)
                 {
-                    simplifiedObject["png_generated"] = true;
-                    simplifiedObject["png_width"] = image.Width;
-                    simplifiedObject["png_height"] = image.Height;
-                    simplifiedObject["png_dpi"] = image.Dpi;
+                    simplified["png_generated"] = true;
+                    simplified["png_width"] = image.Width;
+                    simplified["png_height"] = image.Height;
+                    simplified["png_dpi"] = image.Dpi;
                 }
                 else if (!string.IsNullOrWhiteSpace(imageError))
                 {
-                    simplifiedObject["png_generated"] = false;
-                    simplifiedObject["png_error"] = imageError;
+                    simplified["png_generated"] = false;
+                    simplified["png_error"] = imageError;
+                }
+
+                resultNode = simplified;
+            }
+            else
+            {
+                resultNode = node;
+            }
+        }
+
+        payload["result"] = resultNode;
+        if (selectionContext && resultNode is JsonObject flattened)
+        {
+            // Preserve the 0.4.x top-level selection fields while keeping the
+            // detailed entity list inside "result" only (avoids duplicating
+            // large entity payloads).
+            foreach (var key in new[]
+                     {
+                         "selection_id", "selection_path", "entity_count",
+                         "summary", "truncated"
+                     })
+            {
+                if (flattened[key] != null)
+                {
+                    payload[key] = flattened[key]!.DeepClone();
                 }
             }
+        }
 
-            structured = JsonSerializer.SerializeToElement(
-                node,
-                ServerJson.Options);
-        }
-        else
+        if (image != null)
         {
-            structured = JsonSerializer.SerializeToElement(
-                new
-                {
-                    status = response.Status,
-                    message = response.Message,
-                    elapsed_ms = response.ElapsedMilliseconds,
-                    document = response.Document,
-                    output = response.Output
-                },
-                ServerJson.Options);
+            payload["png_generated"] = true;
+            payload["png_width"] = image.Width;
+            payload["png_height"] = image.Height;
+            payload["png_dpi"] = image.Dpi;
         }
+        else if (!string.IsNullOrWhiteSpace(imageError))
+        {
+            payload["png_generated"] = false;
+            payload["png_error"] = imageError;
+        }
+
+        var structured = JsonSerializer.SerializeToElement(payload, ServerJson.Options);
 
         content.Insert(
             0,
@@ -399,6 +448,21 @@ internal sealed class McpServer
             isError = response.Status != "completed"
         };
     }
+
+    private static string? ResolveZwcadDirectory(InstanceRegistration instance)
+    {
+        if (IsZwcadDirectory(instance.CadInstallDirectory))
+        {
+            return instance.CadInstallDirectory;
+        }
+
+        var configured = Environment.GetEnvironmentVariable("ZWCAD_DIR");
+        return IsZwcadDirectory(configured) ? configured : null;
+    }
+
+    private static bool IsZwcadDirectory(string? directory) =>
+        !string.IsNullOrWhiteSpace(directory) &&
+        File.Exists(Path.Combine(directory!, "ZwManaged.dll"));
 
     private async Task<object> GetContextAsync(CancellationToken cancellationToken)
     {

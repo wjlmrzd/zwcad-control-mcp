@@ -5,9 +5,12 @@ namespace Zwcad.ControlMcp.Server;
 internal static class SelectionImageRenderer
 {
     private const int RenderDpi = 150;
+    private const int MinimumDpi = 72;
+    private const int MaximumDpi = 300;
 
     public static SelectionImageCapture Render(string pdfPath, int dpi = RenderDpi)
     {
+        var effectiveDpi = Math.Max(MinimumDpi, Math.Min(MaximumDpi, dpi));
         if (!File.Exists(pdfPath))
         {
             throw new FileNotFoundException(
@@ -24,7 +27,7 @@ internal static class SelectionImageRenderer
             null,
             new RenderOptions
             {
-                Dpi = dpi,
+                Dpi = effectiveDpi,
                 UseTiling = true
             });
 
@@ -35,7 +38,7 @@ internal static class SelectionImageRenderer
             pngBytes,
             width,
             height,
-            RenderDpi);
+            effectiveDpi);
     }
 
     internal static (int Width, int Height) ReadPngDimensions(byte[] bytes)

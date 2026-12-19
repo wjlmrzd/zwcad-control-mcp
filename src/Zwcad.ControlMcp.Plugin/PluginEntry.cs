@@ -4,6 +4,7 @@ using System.Linq;
 using System.IO;
 using System.Reflection;
 using System.Threading;
+using System.Threading.Tasks;
 using Zwcad.ControlMcp.Contracts;
 using ZwSoft.ZwCAD.ApplicationServices;
 using ZwSoft.ZwCAD.EditorInput;
@@ -17,15 +18,21 @@ namespace Zwcad.ControlMcp.Plugin;
 
 public sealed class PluginEntry : IExtensionApplication
 {
+    private const int DispatchWatchdogMilliseconds = 3000;
     private static PluginEntry? _current;
     private readonly ConcurrentQueue<CadWorkItem> _queue =
         new ConcurrentQueue<CadWorkItem>();
     private readonly ConcurrentDictionary<Document, string[]> _lastPreselection =
         new ConcurrentDictionary<Document, string[]>();
+    private readonly ConcurrentDictionary<Document, bool> _attachedDocuments =
+        new ConcurrentDictionary<Document, bool>();
     private CadExecutionEngine? _executionEngine;
     private InstanceRegistrationHost? _instanceRegistration;
     private PipeHost? _pipeHost;
+    private System.Windows.Forms.Control? _uiInvoker;
+    private System.Threading.Timer? _watchdogTimer;
     private int _dispatchPending;
+    private long _dispatchPendingSinceTicks;
     private bool _terminated;
 
     public void Initialize()
@@ -50,16 +57,41 @@ public sealed class PluginEntry : IExtensionApplication
         _executionEngine = new CadExecutionEngine(
             _instanceRegistration.InstanceId,
             dataDirectory);
-        CadApplication.Idle += OnCadIdle;
-        var activeDocument = CadApplication.DocumentManager.MdiActiveDocument;
-        if (activeDocument != null)
+
+        // A hidden WinForms control gives the plugin a message-loop-bound
+        // handle on the CAD UI thread so pipe callbacks can wake the main
+        // thread even when ZWCAD is minimized or in the background.
+        try
         {
-            activeDocument.ImpliedSelectionChanged += OnImpliedSelectionChanged;
+            _uiInvoker = new System.Windows.Forms.Control();
+            _uiInvoker.CreateControl();
+            var handle = _uiInvoker.Handle;
+            GC.KeepAlive(handle);
         }
+        catch (System.Exception exception)
+        {
+            PluginLog.Write("Failed to create UI invoker control: " + exception);
+            _uiInvoker = null;
+        }
+
+        CadApplication.Idle += OnCadIdle;
+        var documentManager = CadApplication.DocumentManager;
+        documentManager.DocumentCreated += OnDocumentCreated;
+        documentManager.DocumentBecameCurrent += OnDocumentBecameCurrent;
+        documentManager.DocumentToBeDestroyed += OnDocumentToBeDestroyed;
+        foreach (Document document in documentManager)
+        {
+            AttachDocument(document);
+        }
+
+        _watchdogTimer = new System.Threading.Timer(
+            _ => PostDispatchWatchdogCheck(),
+            null,
+            1000,
+            1000);
         _pipeHost = new PipeHost(_instanceRegistration.PipeName, Enqueue);
         _pipeHost.Start();
         PluginLog.Write("Plugin initialized; named-pipe listener is starting.");
-
     }
 
     public void Terminate()
@@ -72,11 +104,27 @@ public sealed class PluginEntry : IExtensionApplication
         _terminated = true;
         AppDomain.CurrentDomain.AssemblyResolve -= ResolveLoadedAssembly;
         CadApplication.Idle -= OnCadIdle;
-        var activeDocument = CadApplication.DocumentManager.MdiActiveDocument;
-        if (activeDocument != null)
+        var documentManager = CadApplication.DocumentManager;
+        documentManager.DocumentCreated -= OnDocumentCreated;
+        documentManager.DocumentBecameCurrent -= OnDocumentBecameCurrent;
+        documentManager.DocumentToBeDestroyed -= OnDocumentToBeDestroyed;
+        foreach (var document in _attachedDocuments.Keys.ToArray())
         {
-            activeDocument.ImpliedSelectionChanged -= OnImpliedSelectionChanged;
+            DetachDocument(document);
         }
+
+        _watchdogTimer?.Dispose();
+        _watchdogTimer = null;
+        try
+        {
+            _uiInvoker?.Dispose();
+        }
+        catch
+        {
+            // UI thread may already be tearing down.
+        }
+
+        _uiInvoker = null;
         _pipeHost?.Dispose();
         _pipeHost = null;
         _instanceRegistration?.Dispose();
@@ -146,13 +194,96 @@ public sealed class PluginEntry : IExtensionApplication
         _queue.Enqueue(workItem);
         PluginLog.Write(
             $"Request {workItem.Request.RequestId} enqueued: {workItem.Request.Operation}.");
+        WakeUiThread();
+    }
+
+    private void WakeUiThread()
+    {
+        var invoker = _uiInvoker;
+        if (invoker == null || !invoker.IsHandleCreated)
+        {
+            return;
+        }
+
+        try
+        {
+            invoker.BeginInvoke(new Action(() =>
+            {
+                try
+                {
+                    OnCadIdle(this, EventArgs.Empty);
+                }
+                catch (System.Exception exception)
+                {
+                    PluginLog.Write(
+                        "Failed to dispatch from UI invoker: " + exception);
+                }
+            }));
+        }
+        catch (System.Exception exception)
+        {
+            PluginLog.Write("Failed to wake the UI thread: " + exception.Message);
+        }
+    }
+
+    private void AttachDocument(Document? document)
+    {
+        if (document == null)
+        {
+            return;
+        }
+
+        if (!_attachedDocuments.TryAdd(document, true))
+        {
+            return;
+        }
+
+        document.ImpliedSelectionChanged += OnImpliedSelectionChanged;
+        PluginLog.Write($"Attached ImpliedSelectionChanged to document '{document.Name}'.");
+    }
+
+    private void DetachDocument(Document? document)
+    {
+        if (document == null)
+        {
+            return;
+        }
+
+        if (_attachedDocuments.TryRemove(document, out _))
+        {
+            try
+            {
+                document.ImpliedSelectionChanged -= OnImpliedSelectionChanged;
+            }
+            catch
+            {
+                // Document may already be closing.
+            }
+        }
+
+        _lastPreselection.TryRemove(document, out _);
+    }
+
+    private void OnDocumentCreated(object sender, DocumentCollectionEventArgs e)
+    {
+        AttachDocument(e.Document);
+    }
+
+    private void OnDocumentBecameCurrent(object sender, DocumentCollectionEventArgs e)
+    {
+        AttachDocument(e.Document);
+    }
+
+    private void OnDocumentToBeDestroyed(object sender, DocumentCollectionEventArgs e)
+    {
+        DetachDocument(e.Document);
     }
 
     private void OnImpliedSelectionChanged(
         object sender,
         EventArgs eventArgs)
     {
-        if (sender is not Document document)
+        if (!(sender is Document document))
         {
             return;
         }
@@ -160,20 +291,28 @@ public sealed class PluginEntry : IExtensionApplication
         try
         {
             var selection = document.Editor.SelectImplied();
+            string[] handles = Array.Empty<string>();
             if (selection.Status == PromptStatus.OK &&
                 selection.Value != null)
             {
-                var handles = selection.Value
+                handles = selection.Value
                     .GetObjectIds()
                     .Select(item => item.Handle.ToString())
                     .ToArray();
-                if (handles.Length != 0)
-                {
-                    _lastPreselection[document] = handles;
-                    PluginLog.Write(
-                        $"Cached {handles.Length} preselected entities from " +
-                        "ImpliedSelectionChanged.");
-                }
+            }
+
+            if (handles.Length == 0)
+            {
+                _lastPreselection.TryRemove(document, out _);
+                PluginLog.Write(
+                    "Cleared cached preselection (selection is empty or cancelled).");
+            }
+            else
+            {
+                _lastPreselection[document] = handles;
+                PluginLog.Write(
+                    $"Cached {handles.Length} preselected entities from " +
+                    "ImpliedSelectionChanged.");
             }
         }
         catch (System.Exception exception)
@@ -192,12 +331,81 @@ public sealed class PluginEntry : IExtensionApplication
 
         try
         {
-            QueueCadCommand();
+            CheckDispatchWatchdog();
+            if (!_queue.IsEmpty)
+            {
+                QueueCadCommand();
+            }
         }
         catch (System.Exception exception)
         {
             PluginLog.Write("Failed to dispatch from ZWCAD Idle: " + exception);
         }
+    }
+
+    private void PostDispatchWatchdogCheck()
+    {
+        if (_terminated || Volatile.Read(ref _dispatchPending) != 1)
+        {
+            return;
+        }
+
+        var invoker = _uiInvoker;
+        if (invoker == null || !invoker.IsHandleCreated)
+        {
+            return;
+        }
+
+        try
+        {
+            invoker.BeginInvoke(new Action(() =>
+            {
+                try
+                {
+                    CheckDispatchWatchdog();
+                    if (!_terminated && !_queue.IsEmpty &&
+                        Volatile.Read(ref _dispatchPending) == 0)
+                    {
+                        QueueCadCommand();
+                    }
+                }
+                catch (System.Exception exception)
+                {
+                    PluginLog.Write("Watchdog check failed: " + exception.Message);
+                }
+            }));
+        }
+        catch
+        {
+            // UI thread is shutting down.
+        }
+    }
+
+    private void CheckDispatchWatchdog()
+    {
+        if (Volatile.Read(ref _dispatchPending) != 1)
+        {
+            return;
+        }
+
+        var since = Interlocked.Read(ref _dispatchPendingSinceTicks);
+        if (since == 0)
+        {
+            return;
+        }
+
+        var elapsedTicks = DateTime.UtcNow.Ticks - since;
+        if (elapsedTicks < TimeSpan.TicksPerMillisecond * DispatchWatchdogMilliseconds)
+        {
+            return;
+        }
+
+        PluginLog.Write(
+            $"Dispatch watchdog fired after {elapsedTicks / TimeSpan.TicksPerMillisecond} ms; " +
+            "releasing the dispatch lock.");
+        FailNext(
+            "ZWCAD did not execute the queued command within 3 seconds; " +
+            "the dispatch watchdog released the lock.");
     }
 
     private void QueueCadCommand()
@@ -208,9 +416,11 @@ public sealed class PluginEntry : IExtensionApplication
             return;
         }
 
+        Interlocked.Exchange(ref _dispatchPendingSinceTicks, DateTime.UtcNow.Ticks);
         if (_queue.IsEmpty)
         {
             Interlocked.Exchange(ref _dispatchPending, 0);
+            Interlocked.Exchange(ref _dispatchPendingSinceTicks, 0);
             return;
         }
 
@@ -272,6 +482,7 @@ public sealed class PluginEntry : IExtensionApplication
         if (!_queue.TryDequeue(out var workItem))
         {
             Interlocked.Exchange(ref _dispatchPending, 0);
+            Interlocked.Exchange(ref _dispatchPendingSinceTicks, 0);
             return;
         }
 
@@ -306,6 +517,19 @@ public sealed class PluginEntry : IExtensionApplication
         finally
         {
             Interlocked.Exchange(ref _dispatchPending, 0);
+            Interlocked.Exchange(ref _dispatchPendingSinceTicks, 0);
+            if (!_terminated && !_queue.IsEmpty)
+            {
+                // Process the next queued request without waiting for Idle.
+                try
+                {
+                    QueueCadCommand();
+                }
+                catch (System.Exception exception)
+                {
+                    PluginLog.Write("Failed to queue next request: " + exception.Message);
+                }
+            }
         }
     }
 
@@ -322,5 +546,6 @@ public sealed class PluginEntry : IExtensionApplication
         }
 
         Interlocked.Exchange(ref _dispatchPending, 0);
+        Interlocked.Exchange(ref _dispatchPendingSinceTicks, 0);
     }
 }

@@ -154,27 +154,93 @@ internal sealed class SelectionInspector
     {
         SelectionResolution? resolution = savedSelection;
         var source = (request.SelectionMode ?? "selection_id").ToLowerInvariant();
-        if (source != "selection_id")
+        Extents3d? regionBounds = null;
+        if (source == "window")
         {
-            var acquired = AcquireSelection(documentRecord.Document.Editor, request);
+            using (var timeout = new SelectionPromptTimeout(request.InteractionTimeoutMs))
+            {
+                var editor = documentRecord.Document.Editor;
+                var prompt = string.IsNullOrWhiteSpace(request.Prompt)
+                    ? "请选择需要 AI 理解的区域"
+                    : request.Prompt;
+                var first = editor.GetPoint("\n" + prompt + "：指定第一个角点");
+                if (first.Status == PromptStatus.Cancel)
+                {
+                    return CancelledCapture(
+                        request,
+                        "The ZWCAD capture window prompt was cancelled.");
+                }
+
+                if (first.Status != PromptStatus.OK)
+                {
+                    return FailedCapture(
+                        request,
+                        "capture_failed",
+                        $"Capture first corner ended with status {first.Status}.");
+                }
+
+                var cornerOptions = new PromptCornerOptions(
+                    "\n指定另一个角点",
+                    first.Value);
+                var second = editor.GetCorner(cornerOptions);
+                if (timeout.IsExpired)
+                {
+                    return FailedCapture(
+                        request,
+                        "timeout",
+                        "The ZWCAD capture window prompt timed out and was cancelled.");
+                }
+
+                if (second.Status == PromptStatus.Cancel)
+                {
+                    return CancelledCapture(
+                        request,
+                        "The ZWCAD capture window prompt was cancelled.");
+                }
+
+                if (second.Status != PromptStatus.OK)
+                {
+                    return FailedCapture(
+                        request,
+                        "capture_failed",
+                        $"Capture second corner ended with status {second.Status}.");
+                }
+
+                // Use the raw two-corner region directly so long road
+                // centerlines/pipelines crossing the window border are not
+                // dropped by a SelectWindow crossing filter.
+                regionBounds = new Extents3d(
+                    new Point3d(
+                        Math.Min(first.Value.X, second.Value.X),
+                        Math.Min(first.Value.Y, second.Value.Y),
+                        Math.Min(first.Value.Z, second.Value.Z)),
+                    new Point3d(
+                        Math.Max(first.Value.X, second.Value.X),
+                        Math.Max(first.Value.Y, second.Value.Y),
+                        Math.Max(first.Value.Z, second.Value.Z)));
+            }
+        }
+        else if (source != "selection_id")
+        {
+            SelectionAcquireResult acquired;
+            using (var timeout = new SelectionPromptTimeout(request.InteractionTimeoutMs))
+            {
+                acquired = AcquireSelection(documentRecord.Document.Editor, request);
+            }
+
             if (acquired.Status == PromptStatus.Cancel)
             {
-                return new CadResponse
-                {
-                    RequestId = request.RequestId,
-                    Status = "cancelled_by_user",
-                    Message = "The ZWCAD selection prompt was cancelled."
-                };
+                return CancelledCapture(
+                    request,
+                    "The ZWCAD selection prompt was cancelled.");
             }
 
             if (acquired.Status != PromptStatus.OK || acquired.Selection == null)
             {
-                return new CadResponse
-                {
-                    RequestId = request.RequestId,
-                    Status = "capture_failed",
-                    Message = $"Capture selection ended with status {acquired.Status}."
-                };
+                return FailedCapture(
+                    request,
+                    "capture_failed",
+                    $"Capture selection ended with status {acquired.Status}.");
             }
 
             var objectIds = acquired.Selection.GetObjectIds();
@@ -187,21 +253,20 @@ internal sealed class SelectionInspector
             resolution = new SelectionResolution(record, objectIds, Array.Empty<string>());
         }
 
-        if (resolution == null)
+        if (regionBounds == null && resolution == null)
         {
             throw new InvalidOperationException(
                 "selection_id is required when capture source is selection_id.");
         }
 
-        var bounds = GetBounds(documentRecord.Document, resolution.ObjectIds);
+        var bounds = regionBounds ??
+                     GetBounds(documentRecord.Document, resolution!.ObjectIds);
         if (!bounds.HasValue)
         {
-            return new CadResponse
-            {
-                RequestId = request.RequestId,
-                Status = "capture_failed",
-                Message = "No drawable entities were found for capture."
-            };
+            return FailedCapture(
+                request,
+                "capture_failed",
+                "No drawable entities were found for capture.");
         }
 
         var capture = _pdfPlotter.Plot(
@@ -210,7 +275,7 @@ internal sealed class SelectionInspector
             request.RequestId);
         var snapshot = new CaptureSnapshot
         {
-            SelectionId = resolution.Record.SelectionId,
+            SelectionId = resolution?.Record.SelectionId,
             DocumentId = documentRecord.DocumentId,
             Source = source
         };
@@ -219,13 +284,34 @@ internal sealed class SelectionInspector
         {
             RequestId = request.RequestId,
             Status = "completed",
-            Message = $"Captured {resolution.ObjectIds.Count} entity/ies.",
+            Message = regionBounds.HasValue
+                ? "Captured window region."
+                : $"Captured {resolution!.ObjectIds.Count} entity/ies.",
             ResultJson = WireJson.Serialize(snapshot),
             FilePath = capture.Path,
             FileMimeType = "application/pdf",
             FileName = Path.GetFileName(capture.Path)
         };
     }
+
+    private static CadResponse CancelledCapture(CadRequest request, string message) =>
+        new CadResponse
+        {
+            RequestId = request.RequestId,
+            Status = "cancelled_by_user",
+            Message = message
+        };
+
+    private static CadResponse FailedCapture(
+        CadRequest request,
+        string status,
+        string message) =>
+        new CadResponse
+        {
+            RequestId = request.RequestId,
+            Status = status,
+            Message = message
+        };
 
     private static Extents3d? GetBounds(
         Document document,
@@ -301,6 +387,8 @@ internal sealed class SelectionInspector
                 {
                     var entitySnapshot = CreateEntitySnapshot(
                         entity,
+                        document.Database,
+                        transaction,
                         request.IncludeGeometry,
                         request.IncludeProperties);
                     snapshot.Entities.Add(entitySnapshot);
@@ -327,11 +415,8 @@ internal sealed class SelectionInspector
         snapshot.OmittedEntityCount =
             Math.Max(0, snapshot.LiveEntityCount - snapshot.ReturnedEntityCount);
         snapshot.Truncated = snapshot.OmittedEntityCount > 0;
-        if (snapshot.Truncated)
-        {
-            snapshot.Entities.Clear();
-            snapshot.ReturnedEntityCount = 0;
-        }
+        // Keep the full per-entity details on disk (sel_*.json); the MCP
+        // summary layer is responsible for hiding details when truncated.
         snapshot.EntityCountsByType = SortCounts(snapshot.EntityCountsByType);
         snapshot.EntityCountsByLayer = SortCounts(snapshot.EntityCountsByLayer);
         if (aggregateBounds.HasValue)
@@ -440,6 +525,8 @@ internal sealed class SelectionInspector
 
     private static EntitySnapshot CreateEntitySnapshot(
         Entity entity,
+        Database database,
+        Transaction transaction,
         bool includeGeometry,
         bool includeProperties)
     {
@@ -461,6 +548,10 @@ internal sealed class SelectionInspector
         if (includeProperties)
         {
             snapshot.Properties["lineweight"] = entity.LineWeight.ToString();
+            if (!string.IsNullOrWhiteSpace(entity.Linetype))
+            {
+                snapshot.Properties["linetype_scale"] = Number(entity.LinetypeScale);
+            }
         }
 
         if (!includeGeometry)
@@ -488,35 +579,321 @@ internal sealed class SelectionInspector
                 snapshot.Properties["length"] = Number(arc.Length);
                 break;
             case Polyline polyline:
+            {
                 snapshot.Properties["closed"] = polyline.Closed.ToString();
                 snapshot.Properties["length"] = Number(polyline.Length);
+                snapshot.Properties["constant_width"] = Number(polyline.ConstantWidth);
                 TryAddArea(snapshot, polyline);
+                var bulges = new List<double>();
+                var startWidths = new List<double>();
+                var endWidths = new List<double>();
                 for (var index = 0; index < polyline.NumberOfVertices; index++)
                 {
                     snapshot.Vertices.Add(Point(polyline.GetPoint3dAt(index)));
+                    bulges.Add(polyline.GetBulgeAt(index));
+                    startWidths.Add(polyline.GetStartWidthAt(index));
+                    endWidths.Add(polyline.GetEndWidthAt(index));
                 }
+
+                snapshot.Properties["bulges"] = RuntimeJsonWriter.Serialize(bulges);
+                snapshot.Properties["start_widths"] = RuntimeJsonWriter.Serialize(startWidths);
+                snapshot.Properties["end_widths"] = RuntimeJsonWriter.Serialize(endWidths);
                 break;
+            }
+            case Dimension dimension:
+                snapshot.Properties["measurement"] = Number(dimension.Measurement);
+                snapshot.Properties["override_text"] = dimension.DimensionText ?? string.Empty;
+                snapshot.Properties["dim_style"] = dimension.DimensionStyleName ?? string.Empty;
+                try
+                {
+                    snapshot.Properties["text_position"] =
+                        PointText(dimension.TextPosition);
+                }
+                catch
+                {
+                    // Some dimension subclasses use the default text position.
+                }
+
+                break;
+            case MLeader mleader:
+            {
+                try
+                {
+                    var mtext = mleader.MText;
+                    if (mtext != null)
+                    {
+                        snapshot.Properties["plain_text"] = mtext.Text ?? string.Empty;
+                        snapshot.Properties["raw_contents"] = mtext.Contents ?? string.Empty;
+                        snapshot.Properties["text_style"] = mtext.TextStyleName ?? string.Empty;
+                        snapshot.Properties["text_height"] = Number(mtext.TextHeight);
+                    }
+                }
+                catch
+                {
+                    // MLeader content may be a block or tolerance instead of text.
+                }
+
+                var leaders = new List<Dictionary<string, object?>>();
+                try
+                {
+                    var leaderIndexes = mleader.GetLeaderIndexes();
+                    if (leaderIndexes != null)
+                    {
+                        foreach (var leaderIndexValue in leaderIndexes)
+                        {
+                            var leaderIndex = Convert.ToInt32(
+                                leaderIndexValue,
+                                CultureInfo.InvariantCulture);
+                            var lineIndexes = mleader.GetLeaderLineIndexes(leaderIndex);
+                            if (lineIndexes == null)
+                            {
+                                continue;
+                            }
+
+                            foreach (var lineIndexValue in lineIndexes)
+                            {
+                                var lineIndex = Convert.ToInt32(
+                                    lineIndexValue,
+                                    CultureInfo.InvariantCulture);
+                                var first = mleader.GetFirstVertex(lineIndex);
+                                var last = mleader.GetLastVertex(lineIndex);
+                                leaders.Add(new Dictionary<string, object?>
+                                {
+                                    ["leader_index"] = leaderIndex,
+                                    ["line_index"] = lineIndex,
+                                    ["start"] = Point(first),
+                                    ["end"] = Point(last)
+                                });
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    // Leader geometry is best-effort.
+                }
+
+                if (leaders.Count > 0)
+                {
+                    snapshot.Properties["leaders"] = RuntimeJsonWriter.Serialize(leaders);
+                }
+
+                break;
+            }
+            case Table table:
+            {
+                var rows = new List<List<string>>();
+                try
+                {
+                    var rowCount = table.Rows.Count;
+                    var columnCount = table.Columns.Count;
+                    for (var row = 0; row < rowCount; row++)
+                    {
+                        var cells = new List<string>();
+                        for (var column = 0; column < columnCount; column++)
+                        {
+                            string value;
+                            try
+                            {
+                                value = table.TextString(row, column) ?? string.Empty;
+                            }
+                            catch
+                            {
+                                value = string.Empty;
+                            }
+
+                            cells.Add(value);
+                        }
+
+                        rows.Add(cells);
+                    }
+                }
+                catch
+                {
+                    // Table access may fail on partially initialized tables.
+                }
+
+                snapshot.Properties["table_cells"] = RuntimeJsonWriter.Serialize(rows);
+                try
+                {
+                    snapshot.Properties["table_style"] = table.TableStyleName ?? string.Empty;
+                }
+                catch
+                {
+                    // Ignore unavailable table style names.
+                }
+
+                break;
+            }
             case DBText text:
                 snapshot.Properties["text"] = text.TextString;
                 snapshot.Properties["position"] = PointText(text.Position);
                 snapshot.Properties["height"] = Number(text.Height);
                 snapshot.Properties["rotation"] = Number(text.Rotation);
+                snapshot.Properties["text_style"] = text.TextStyleName ?? string.Empty;
                 break;
             case MText mtext:
-                snapshot.Properties["text"] = mtext.Contents;
+                snapshot.Properties["plain_text"] = mtext.Text ?? string.Empty;
+                snapshot.Properties["raw_contents"] = mtext.Contents ?? string.Empty;
+                snapshot.Properties["text"] = mtext.Text ?? string.Empty;
                 snapshot.Properties["location"] = PointText(mtext.Location);
                 snapshot.Properties["text_height"] = Number(mtext.TextHeight);
                 snapshot.Properties["rotation"] = Number(mtext.Rotation);
+                snapshot.Properties["text_style"] = mtext.TextStyleName ?? string.Empty;
+                AddTextStyleFont(snapshot, mtext.TextStyleName, database, transaction);
                 break;
             case BlockReference block:
-                snapshot.Properties["block_name"] = block.Name;
+            {
+                var blockName = block.Name;
+                var isDynamic = false;
+                try
+                {
+                    isDynamic = block.IsDynamicBlock;
+                    var dynamicRecordId = block.DynamicBlockTableRecord;
+                    if (!dynamicRecordId.IsNull)
+                    {
+                        var dynamicRecord = transaction.GetObject(
+                            dynamicRecordId,
+                            OpenMode.ForRead,
+                            false) as BlockTableRecord;
+                        if (dynamicRecord != null &&
+                            !string.IsNullOrWhiteSpace(dynamicRecord.Name))
+                        {
+                            blockName = dynamicRecord.Name;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Non-dynamic or unresolved blocks fall back to Name.
+                }
+
+                snapshot.Properties["block_name"] = blockName;
+                snapshot.Properties["effective_block_name"] = block.Name;
+                snapshot.Properties["is_dynamic"] = isDynamic.ToString();
                 snapshot.Properties["position"] = PointText(block.Position);
                 snapshot.Properties["rotation"] = Number(block.Rotation);
                 snapshot.Properties["scale"] = block.ScaleFactors.ToString();
+
+                var attributes = new List<Dictionary<string, object?>>();
+                try
+                {
+                    foreach (ObjectId attributeId in block.AttributeCollection)
+                    {
+                        if (attributeId.IsNull || attributeId.IsErased)
+                        {
+                            continue;
+                        }
+
+                        var attribute = transaction.GetObject(
+                            attributeId,
+                            OpenMode.ForRead,
+                            false) as AttributeReference;
+                        if (attribute == null)
+                        {
+                            continue;
+                        }
+
+                        attributes.Add(new Dictionary<string, object?>
+                        {
+                            ["tag"] = attribute.Tag,
+                            ["text"] = attribute.TextString,
+                            ["position"] = Point(attribute.Position),
+                            ["height"] = attribute.Height,
+                            ["rotation"] = attribute.Rotation
+                        });
+                    }
+                }
+                catch
+                {
+                    // Attribute enumeration is best-effort.
+                }
+
+                if (attributes.Count > 0)
+                {
+                    snapshot.Properties["attributes"] =
+                        RuntimeJsonWriter.Serialize(attributes);
+                }
+
+                if (isDynamic)
+                {
+                    var dynamicProperties = new List<Dictionary<string, object?>>();
+                    try
+                    {
+                        foreach (DynamicBlockReferenceProperty property in
+                                 block.DynamicBlockReferencePropertyCollection)
+                        {
+                            dynamicProperties.Add(new Dictionary<string, object?>
+                            {
+                                ["name"] = property.PropertyName,
+                                ["value"] = property.Value,
+                                ["read_only"] = property.ReadOnly,
+                                ["visible"] = property.VisibleInCurrentVisibilityState
+                            });
+                        }
+                    }
+                    catch
+                    {
+                        // Dynamic property enumeration is best-effort.
+                    }
+
+                    if (dynamicProperties.Count > 0)
+                    {
+                        snapshot.Properties["dynamic_properties"] =
+                            RuntimeJsonWriter.Serialize(dynamicProperties);
+                    }
+                }
+
+                break;
+            }
+            case ProxyEntity proxy:
+                snapshot.Properties["proxy"] = "true";
+                snapshot.Properties["original_class_name"] =
+                    proxy.OriginalClassName ?? string.Empty;
+                snapshot.Properties["application_description"] =
+                    proxy.ApplicationDescription ?? string.Empty;
                 break;
         }
 
         return snapshot;
+    }
+
+    private static void AddTextStyleFont(
+        EntitySnapshot snapshot,
+        string? styleName,
+        Database database,
+        Transaction transaction)
+    {
+        if (string.IsNullOrWhiteSpace(styleName))
+        {
+            return;
+        }
+
+        try
+        {
+            var styleTable = transaction.GetObject(
+                database.TextStyleTableId,
+                OpenMode.ForRead) as TextStyleTable;
+            if (styleTable == null || !styleTable.Has(styleName!))
+            {
+                return;
+            }
+
+            var record = transaction.GetObject(
+                styleTable[styleName!],
+                OpenMode.ForRead) as TextStyleTableRecord;
+            if (record == null)
+            {
+                return;
+            }
+
+            snapshot.Properties["font_file"] = record.FileName ?? string.Empty;
+            snapshot.Properties["big_font_file"] = record.BigFontFileName ?? string.Empty;
+        }
+        catch
+        {
+            // Font details are best-effort.
+        }
     }
 
     private static void TryAddArea(EntitySnapshot snapshot, Polyline polyline)

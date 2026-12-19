@@ -8,6 +8,8 @@ internal sealed class RoslynCompiler
 {
     private readonly Dictionary<string, IReadOnlyList<MetadataReference>> _references =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CompilationOutput> _compileCache =
+        new(StringComparer.OrdinalIgnoreCase);
     private readonly object _referenceLock = new();
 
     public CompilationOutput Compile(string code, string? zwcadDirectory = null)
@@ -40,6 +42,15 @@ internal sealed class RoslynCompiler
             }
             """;
 
+        var cacheKey = ComputeCacheKey(source, zwcadDirectory);
+        lock (_referenceLock)
+        {
+            if (_compileCache.TryGetValue(cacheKey, out var cached))
+            {
+                return cached;
+            }
+        }
+
         var syntaxTree = CSharpSyntaxTree.ParseText(
             source,
             new CSharpParseOptions(LanguageVersion.CSharp12));
@@ -59,9 +70,24 @@ internal sealed class RoslynCompiler
             .Select(ToDiagnostic)
             .ToList();
 
-        return emit.Success
+        var output = emit.Success
             ? new CompilationOutput(peStream.ToArray(), diagnostics)
             : new CompilationOutput(null, diagnostics);
+        lock (_referenceLock)
+        {
+            _compileCache[cacheKey] = output;
+        }
+
+        return output;
+    }
+
+    private static string ComputeCacheKey(string source, string? zwcadDirectory)
+    {
+        using var sha = System.Security.Cryptography.SHA256.Create();
+        var bytes = System.Text.Encoding.UTF8.GetBytes(
+            (zwcadDirectory ?? string.Empty) + "\n" + source);
+        var hash = sha.ComputeHash(bytes);
+        return BitConverter.ToString(hash).Replace("-", string.Empty);
     }
 
     private static CompilationDiagnostic ToDiagnostic(Diagnostic diagnostic)
@@ -101,12 +127,12 @@ internal sealed class RoslynCompiler
     private static IReadOnlyList<MetadataReference> BuildReferences(
         string zwcadDirectory)
     {
-        var frameworkDirectory = Environment.GetEnvironmentVariable("NET48_REFERENCE_DIR")
-                                 ?? @"C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8";
-        if (!Directory.Exists(frameworkDirectory))
+        var frameworkDirectory = ResolveFrameworkReferenceDirectory();
+        if (frameworkDirectory == null)
         {
             throw new DirectoryNotFoundException(
-                $"The .NET Framework 4.8 reference directory was not found: {frameworkDirectory}");
+                "The .NET Framework 4.8 reference directory was not found. " +
+                "Set NET48_REFERENCE_DIR or place reference assemblies in ref\\net48 next to the server.");
         }
 
         var pluginAssembly = LocatePluginAssembly();
@@ -122,6 +148,9 @@ internal sealed class RoslynCompiler
             Path.Combine(frameworkDirectory, "System.Drawing.dll"),
             Path.Combine(frameworkDirectory, "System.Numerics.dll"),
             Path.Combine(frameworkDirectory, "System.Runtime.Serialization.dll"),
+            Path.Combine(frameworkDirectory, "System.Xml.dll"),
+            Path.Combine(frameworkDirectory, "Microsoft.CSharp.dll"),
+            Path.Combine(frameworkDirectory, "System.Windows.Forms.dll"),
             Path.Combine(zwcadDirectory, "ZwManaged.dll"),
             Path.Combine(zwcadDirectory, "ZwDatabaseMgd.dll"),
             pluginAssembly,
@@ -145,6 +174,26 @@ internal sealed class RoslynCompiler
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Select(path => MetadataReference.CreateFromFile(path))
             .ToArray();
+    }
+
+    internal static string? ResolveFrameworkReferenceDirectory()
+    {
+        var candidates = new List<string?>
+        {
+            Environment.GetEnvironmentVariable("NET48_REFERENCE_DIR"),
+            Path.Combine(AppContext.BaseDirectory, "ref", "net48"),
+            @"C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8"
+        };
+        foreach (var candidate in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(candidate) &&
+                File.Exists(Path.Combine(candidate!, "mscorlib.dll")))
+            {
+                return Path.GetFullPath(candidate!);
+            }
+        }
+
+        return null;
     }
 
     internal static string LocateZwcadDirectory()
