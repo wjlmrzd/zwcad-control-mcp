@@ -346,7 +346,7 @@ internal static class DrawingTools
         foreach (var handle in handles)
         {
             var id = ToolContext.ResolveHandle(database, handle);
-            var entity = GetEntity(transaction, id);
+            var entity = GetEntity(transaction, id, !dryRun);
             context.EnsureEntityWritable(entity);
             if (!dryRun)
             {
@@ -396,6 +396,11 @@ internal static class DrawingTools
                 continue;
             }
 
+            if (!string.IsNullOrWhiteSpace(targetLayer))
+            {
+                context.EnsureLayer(database, transaction, targetLayer);
+            }
+
             var owner = (BlockTableRecord)transaction.GetObject(entity.OwnerId, OpenMode.ForWrite);
             var offsets = curve.GetOffsetCurves(distance);
             foreach (DBObject item in offsets)
@@ -433,7 +438,7 @@ internal static class DrawingTools
         foreach (var handle in handles)
         {
             var id = ToolContext.ResolveHandle(database, handle);
-            var entity = GetEntity(transaction, id);
+            var entity = GetEntity(transaction, id, !dryRun);
             context.EnsureEntityWritable(entity);
             if (!(entity is Curve curve))
             {
@@ -511,8 +516,8 @@ internal static class DrawingTools
             throw new ToolException("invalid_arguments", "'radius' must be positive.");
         }
 
-        var first = GetEntity(transaction, ToolContext.ResolveHandle(database, handles[0])) as Line;
-        var second = GetEntity(transaction, ToolContext.ResolveHandle(database, handles[1])) as Line;
+        var first = GetEntity(transaction, ToolContext.ResolveHandle(database, handles[0]), !dryRun) as Line;
+        var second = GetEntity(transaction, ToolContext.ResolveHandle(database, handles[1]), !dryRun) as Line;
         if (first == null || second == null)
         {
             throw new ToolException(
@@ -561,8 +566,11 @@ internal static class DrawingTools
         }
 
         var tangentDistance = radius / Math.Tan(theta / 2.0);
-        if (tangentDistance > near1.DistanceTo(intersection) ||
-            tangentDistance > near2.DistanceTo(intersection))
+        // Tangent points must fall before the far endpoint (measured from the
+        // intersection); when the intersection is the corner endpoint itself,
+        // the near-endpoint distance is zero and is NOT the limiting length.
+        if (tangentDistance > far1.DistanceTo(intersection) ||
+            tangentDistance > far2.DistanceTo(intersection))
         {
             throw new ToolException(
                 "fillet_failed",
@@ -618,9 +626,12 @@ internal static class DrawingTools
         return length < 1e-12 ? new Vector2d(1, 0) : new Vector2d(x / length, y / length);
     }
 
-    private static Entity GetEntity(Transaction transaction, ObjectId id)
+    private static Entity GetEntity(Transaction transaction, ObjectId id, bool forWrite = false)
     {
-        var entity = transaction.GetObject(id, OpenMode.ForRead, false) as Entity;
+        var entity = transaction.GetObject(
+            id,
+            forWrite ? OpenMode.ForWrite : OpenMode.ForRead,
+            false) as Entity;
         if (entity == null)
         {
             throw new ToolException("unsupported_entity", "Object is not an entity.");

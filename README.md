@@ -126,7 +126,7 @@ ZWCAD_DIR = 'C:\\Program Files\\ZWSOFT\\ZWCAD 2024'
 pwsh.exe -NoProfile -File .\scripts\pack-portable.ps1 -ZwcadDir 'E:\software\zwcad'
 ```
 
-输出 `dist/zwcad-control-mcp-portable/`，包含 `zwcad-control-mcp.exe` 及依赖、`zwcad-control-mcp.json` 配置模板、`plugin/`（插件与 Contracts DLL）、`ref/net48/`（Roslyn 编译所需 7 个参考程序集）和 `deploy-on-new-pc.ps1`。新电脑拷贝整个目录后运行 `deploy-on-new-pc.ps1`，会递归 `Unblock-File`、探测本机中望安装目录并生成 `mcp-config.generated.json`。
+输出 `dist/zwcad-control-mcp-portable/`，包含 `zwcad-control-mcp.exe` 及依赖、`zwcad-control-mcp.json` 配置模板、`plugin/`（插件与 Contracts DLL）、`ref/net48/`（Roslyn 编译所需 9 个参考程序集）和 `deploy-on-new-pc.ps1`。新电脑拷贝整个目录后运行 `deploy-on-new-pc.ps1`，会递归 `Unblock-File`、探测本机中望安装目录并生成 `mcp-config.generated.json`。
 
 ### 常规构建
 

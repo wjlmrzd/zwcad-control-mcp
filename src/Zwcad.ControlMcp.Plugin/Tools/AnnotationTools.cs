@@ -81,6 +81,7 @@ internal static class AnnotationTools
 
                 var styleName = item.GetString("dim_style", defaultStyle);
                 var referenceHandle = item.GetString("reference_dim_handle", defaultReference);
+                context.EnsureLayer(db, transaction, layer);
                 if (type == "continue")
                 {
                     var points = item.GetPointList("points");
@@ -307,15 +308,11 @@ internal static class AnnotationTools
         int lineIndex = mleader.AddLeaderLine(leaderIndex);
         mleader.AddFirstVertex(lineIndex, arrowPoint);
         mleader.AddLastVertex(lineIndex, textPoint);
-        try
-        {
-            mleader.PostMLeaderToDb(database);
-        }
-        catch
-        {
-            // Some ZWCAD builds add the MLeader during AppendEntity only.
-        }
-
+        // Do NOT call PostMLeaderToDb here: on ZWCAD 2026 it immediately
+        // registers the MLeader in the database outside the transaction
+        // (causing eAlreadyInDb on AppendEntity and leaking entities on
+        // rollback). The caller appends it through the model space and marks
+        // it newly created inside the transaction instead.
         return mleader;
     }
 
@@ -389,6 +386,7 @@ internal static class AnnotationTools
             var modelSpace = (BlockTableRecord)transaction.GetObject(
                 db.CurrentSpaceId,
                 OpenMode.ForWrite);
+            context.EnsureLayer(db, transaction, layer);
             if (!string.IsNullOrWhiteSpace(styleName))
             {
                 var styleTable = (TextStyleTable)transaction.GetObject(
@@ -599,6 +597,7 @@ internal static class AnnotationTools
             var modelSpace = (BlockTableRecord)transaction.GetObject(
                 db.CurrentSpaceId,
                 OpenMode.ForWrite);
+            context.EnsureLayer(db, transaction, layer);
             var table = new Table
             {
                 Layer = layer

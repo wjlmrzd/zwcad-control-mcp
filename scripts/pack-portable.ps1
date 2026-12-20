@@ -26,7 +26,9 @@ $net48Assemblies = @(
     'System.Xml.dll',
     'Microsoft.CSharp.dll',
     'System.Windows.Forms.dll',
-    'System.Drawing.dll'
+    'System.Drawing.dll',
+    'System.Numerics.dll',
+    'System.Runtime.Serialization.dll'
 )
 foreach ($assembly in $net48Assemblies) {
     if (-not (Test-Path -LiteralPath (Join-Path $net48RefDir $assembly))) {
